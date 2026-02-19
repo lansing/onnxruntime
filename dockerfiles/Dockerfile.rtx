@@ -1,0 +1,108 @@
+ARG CUDA_VERSION=12.9.1
+ARG OS=ubuntu22.04
+ARG TENSORRT_RTX_VERSION=1.3.0.35
+ARG PYTHON_VERSION=3.11
+
+FROM nvcr.io/nvidia/cuda:${CUDA_VERSION}-devel-${OS} AS builder
+ARG PYTHON_VERSION
+
+ARG CMAKE_CUDA_ARCHITECTURES="80,86,89,90"
+
+# TODO wget this instead of requiring it locally
+ARG TRT_RTX_ARCHIVE=TensorRT-RTX-${TENSORRT_RTX_VERSION}.Linux.x86_64-gnu.cuda-12.9.tar.gz
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PATH=/usr/local/cuda/bin:${PATH}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    software-properties-common gpg-agent wget && \
+    add-apt-repository -y ppa:deadsnakes/ppa && \
+    wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb && \
+    dpkg -i cuda-keyring_1.1-1_all.deb && \
+    apt-get update && apt-get install -y --no-install-recommends \
+    python${PYTHON_VERSION} \
+    python${PYTHON_VERSION}-dev \
+    python${PYTHON_VERSION}-venv \
+    python3-pip \
+    build-essential ca-certificates ninja-build \
+    zlib1g libcudnn9-dev-cuda-12 && \
+    rm -rf /var/lib/apt/lists/*
+
+# Manually install CMake, ubuntu22 has a version that is too old for onnxruntime
+RUN wget -qO- https://github.com/Kitware/CMake/releases/download/v3.28.1/cmake-3.28.1-linux-x86_64.tar.gz | \
+    tar --strip-components=1 -xz -C /usr/local
+
+
+RUN python${PYTHON_VERSION} -m venv /code/env
+ENV PATH="/code/env/bin:$PATH"
+
+WORKDIR /code
+
+COPY ${TRT_RTX_ARCHIVE} .
+RUN tar -xzf ${TRT_RTX_ARCHIVE} && \
+    rm ${TRT_RTX_ARCHIVE} && \
+    mv TensorRT-RTX* /opt/tensorrt-rtx
+
+ENV PATH=/opt/tensorrt-rtx/bin:${PATH}
+ENV LD_LIBRARY_PATH=/opt/tensorrt-rtx/lib:${LD_LIBRARY_PATH}
+
+COPY . /code
+
+WORKDIR /code
+
+RUN WHEEL_VER=$(echo ${PYTHON_VERSION} | tr -d '.') && \
+    pip install --upgrade pip setuptools wheel numpy packaging && \
+    pip install /opt/tensorrt-rtx/python/*cp${WHEEL_VER}*.whl
+
+# Note: Be mindful of parallel arg, we can run out of memory
+RUN ./build.sh \
+    --config Release \
+    --build_wheel \
+    --parallel 6 \
+    --skip_tests \
+    --skip_submodule_sync \
+    --allow_running_as_root \
+    --use_nv_tensorrt_rtx --tensorrt_rtx_home /opt/tensorrt-rtx \
+    --use_cuda \
+    --cuda_home /usr/local/cuda \
+    --cudnn_home /usr/lib/x86_64-linux-gnu/ \
+    --enable_cuda_profiling \
+    --cmake_extra_defines CMAKE_CUDA_ARCHITECTURES="${CMAKE_CUDA_ARCHITECTURES}"
+
+# Run with target export to get artifacts out
+FROM scratch AS export
+COPY --from=builder /code/build/Linux/Release/dist/*.whl /
+COPY --from=builder /opt/tensorrt-rtx/python/*.whl /
+
+FROM nvcr.io/nvidia/cuda:${CUDA_VERSION}-runtime-${OS} AS runtime
+ARG PYTHON_VERSION
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    software-properties-common && \
+    add-apt-repository ppa:deadsnakes/ppa && \
+    apt-get update && apt-get install -y --no-install-recommends \
+    python${PYTHON_VERSION} \
+    python${PYTHON_VERSION}-venv \
+    python3-pip \
+    libgomp1 && \
+    rm -rf /var/lib/apt/lists/*
+
+
+COPY --from=builder /opt/tensorrt-rtx/lib /opt/tensorrt-rtx/lib
+COPY --from=builder /opt/tensorrt-rtx/bin /opt/tensorrt-rtx/bin
+COPY --from=export /*.whl /tmp/wheels/
+
+ENV LD_LIBRARY_PATH=/opt/tensorrt-rtx/lib:${LD_LIBRARY_PATH}
+ENV PATH=/opt/tensorrt-rtx/bin:${PATH}
+
+RUN WHEEL_VER=$(echo ${PYTHON_VERSION} | tr -d '.') && \
+    python${PYTHON_VERSION} -m venv /opt/env && \
+    /opt/env/bin/pip install --upgrade pip && \
+    /opt/env/bin/pip install /tmp/wheels/*cp${WHEEL_VER}*.whl && \
+    rm -rf /tmp/wheels
+
+ENV PATH="/opt/env/bin:$PATH"
+
+CMD ["/bin/bash"]
